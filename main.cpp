@@ -8,7 +8,7 @@
 
 #define SECTOR_SIZE 512
 
-unsigned char basicDataPartitionGUID[16] = {
+static const unsigned char basicDataPartitionGUID[16] = {
 	0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
 	0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
 };
@@ -16,57 +16,54 @@ unsigned char basicDataPartitionGUID[16] = {
 int main()
 
 {
-	std::vector<std::wstring> devicePaths;
-	HDEVINFO Info = SetupDiGetClassDevsW(&GUID_DEVINTERFACE_DISK, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-	if (Info == INVALID_HANDLE_VALUE)
-	{
-		std::cout << "Error: " << GetLastError() << std::endl;
-		return -1;
-	}
-	
-	for (DWORD index = 0; ; index++)
-	{
-		SP_DEVICE_INTERFACE_DATA interfaceData;
-		interfaceData.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
-
-		if (!SetupDiEnumDeviceInterfaces(Info, NULL, &GUID_DEVINTERFACE_DISK, index, &interfaceData))
+		std::vector<std::wstring> devicePaths;
+		HDEVINFO Info = SetupDiGetClassDevsW(&GUID_DEVINTERFACE_DISK, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+		if (Info == INVALID_HANDLE_VALUE)
 		{
-			if (GetLastError() == ERROR_NO_MORE_ITEMS)
-				break;
-			else
-			{
-				std::cout << "Unexpected error occurrence: " << GetLastError() << std::endl;
-				break;
-			}
+			std::cout << "Error: " << GetLastError() << std::endl;
+			return -1;
 		}
-
-		SP_DEVINFO_DATA devData = {0};
-		devData.cbSize = sizeof(SP_DEVINFO_DATA);
-		DWORD reqSize = 1;
-		if (!SetupDiGetDeviceInterfaceDetailW(Info, &interfaceData, NULL, 0, &reqSize, &devData))
+	
+		for (DWORD index = 0; ; index++)
 		{
-			if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+			SP_DEVICE_INTERFACE_DATA interfaceData;
+			interfaceData.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
+
+			if (!SetupDiEnumDeviceInterfaces(Info, NULL, &GUID_DEVINTERFACE_DISK, index, &interfaceData))
 			{
-				BYTE* allocBytes = new BYTE[reqSize];
-				auto* intBuffer = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(allocBytes);
-				intBuffer->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+				if (GetLastError() == ERROR_NO_MORE_ITEMS)
+					break;
+				else
+				{
+					std::cout << "Unexpected error occurrence: " << GetLastError() << std::endl;
+					break;
+				}
+			}
+
+			DWORD reqSize = 0;
+			if (!SetupDiGetDeviceInterfaceDetailW(Info, &interfaceData, NULL, 0, &reqSize, NULL))
+			{
+				if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+				{
+					std::vector<BYTE> allocBytes(reqSize);
+					auto* intBuffer = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(allocBytes.data());
+					intBuffer->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
 				
 
-				if (!SetupDiGetDeviceInterfaceDetailW(Info, &interfaceData, intBuffer, reqSize, &reqSize, &devData))
-				{
-					std::cout << "Error occurred retrieving device path, error: " << GetLastError() << std::endl;
-					delete[] allocBytes;
-					return -1;
+					if (!SetupDiGetDeviceInterfaceDetailW(Info, &interfaceData, intBuffer, reqSize, &reqSize, NULL))
+					{
+						std::cout << "Error occurred retrieving device path, error: " << GetLastError() << std::endl;
+						SetupDiDestroyDeviceInfoList(Info);
+						return -1;
+					}
+
+					devicePaths.emplace_back(intBuffer->DevicePath);
 				}
-
-				devicePaths.emplace_back(intBuffer->DevicePath);
-				delete[] allocBytes;
 			}
-		}
 		
-	}
+		}
 
-	SetupDiDestroyDeviceInfoList(Info);
+		SetupDiDestroyDeviceInfoList(Info);
 
 	HANDLE driveHandle = CreateFileW(
 	devicePaths[0].c_str(),
@@ -159,30 +156,27 @@ int main()
 		return -1;
 	}
 
+	if (entrySize < 0x80)
+	{
+		std::cout << "Entry size less than 128 bytes, quitting..\n";
+		delete[] entries;
+		delete[] buffer;
+		CloseHandle(driveHandle);
+		return -1;
+	}
 
 	uint64_t firstLBA;
 	for (int entry = 0; entry < numofEntries; entry++)
 	{
 		size_t offset = entry * entrySize;
-		bool isZero = true;
-		for (int i = 0; i < 16; i++)
+
+		if (!std::memcmp(&entries[offset], basicDataPartitionGUID, 16))
 		{
-			if (entries[i + offset] != 0)
-			{
-				isZero = false;
-			}
-		}
-		if (!isZero)
-		{
-			if (!std::memcmp(&entries[offset], basicDataPartitionGUID, 16))
-			{
 				std::memcpy(&firstLBA, &entries[offset + 0x20], 8);
 				break;
-			}
-		}
+		}	
 	}
 
-	std::cout << std::hex << firstLBA*512/1024 << std::endl;
 
 
 	delete[] entries;
