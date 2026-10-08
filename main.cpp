@@ -84,13 +84,13 @@ int main()
 	DWORD bytesRead = 0;
 
 	std::cout << "Drive opened successfully!" << std::endl;
-	unsigned char* buffer = new unsigned char[SECTOR_SIZE];
+	std::vector<BYTE> sector(SECTOR_SIZE);
+	auto* buffer = sector.data();
 	BOOL readSuccess = ReadFile(driveHandle, buffer, SECTOR_SIZE, &bytesRead, NULL);
 	if (!readSuccess || bytesRead != SECTOR_SIZE)
 	{
 		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
 		CloseHandle(driveHandle);
-		delete[] buffer;
 		return -1;
 	}
 	
@@ -102,8 +102,7 @@ int main()
 	if (sig1 == 0x55 && sig2 == 0xAA) { std::cout << "Valid signature.\n"; }
 	else {
 		std::cout << "Signature fail, quitting.." << std::endl; 
-		CloseHandle(driveHandle); 
-		delete[] buffer;
+		CloseHandle(driveHandle); 	
 		return -1;
 	}
 	
@@ -120,11 +119,11 @@ int main()
 	}
 
 	readSuccess = ReadFile(driveHandle, buffer, SECTOR_SIZE, &bytesRead, NULL);
+
 	if (!readSuccess || bytesRead != SECTOR_SIZE)
 	{
 		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
-		CloseHandle(driveHandle);
-		delete[] buffer;
+		CloseHandle(driveHandle);		
 		return -1;
 	}
 
@@ -132,10 +131,9 @@ int main()
 		std::cout << "GPT header signature correct." << std::endl;
 	else
 	{
-		delete[] buffer;
+		CloseHandle(driveHandle);
 		return -1;
 	}
-
 	uint64_t entryArrayLBA;
 	uint32_t numofEntries, entrySize;
 	std::memcpy(&entryArrayLBA, buffer + 0x48, sizeof(uint64_t));
@@ -145,41 +143,183 @@ int main()
 		<< " Entry size: 0x" << entrySize << std::endl;
 	if (entryArrayLBA == 2)
 		std::cout << "No setfilepointer required, we're continuing where we left off.." << std::endl;
-	unsigned char* entries = new unsigned char[numofEntries * entrySize];
-	readSuccess = ReadFile(driveHandle, entries, numofEntries * entrySize, &bytesRead, NULL);
+	std::vector<unsigned char> entries(numofEntries * entrySize);
+	readSuccess = ReadFile(driveHandle, entries.data(), numofEntries * entrySize, &bytesRead, NULL);
 	if (!readSuccess || bytesRead != numofEntries * entrySize) // Reads from LBA 2 to the last entry
 	{
 		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
 		CloseHandle(driveHandle);
-		delete[] entries;
-		delete[] buffer;
+		
 		return -1;
 	}
 
 	if (entrySize < 0x80)
 	{
 		std::cout << "Entry size less than 128 bytes, quitting..\n";
-		delete[] entries;
-		delete[] buffer;
+		
 		CloseHandle(driveHandle);
 		return -1;
 	}
 
-	uint64_t firstLBA;
+	uint64_t firstLBAinSectors = 0;
 	for (int entry = 0; entry < numofEntries; entry++)
 	{
 		size_t offset = entry * entrySize;
 
 		if (!std::memcmp(&entries[offset], basicDataPartitionGUID, 16))
 		{
-				std::memcpy(&firstLBA, &entries[offset + 0x20], 8);
+				std::memcpy(&firstLBAinSectors, &entries[offset + 0x20], 8);
 				break;
 		}	
 	}
 
+	if (!firstLBAinSectors)
+	{
+		std::cout << "Failed to find NTFS boot sector\n";		
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
+	LARGE_INTEGER largeInt;
+	largeInt.QuadPart = firstLBAinSectors * SECTOR_SIZE; // File pointer points to first entry
+	if (!SetFilePointerEx(driveHandle, largeInt, NULL, FILE_BEGIN))
+	{
+		std::cout << "SetFilePointerEx failed with error code: " << GetLastError() << std::endl;		
+		CloseHandle(driveHandle);
+		return -1;
+	}
+	readSuccess = ReadFile(driveHandle, buffer, SECTOR_SIZE, &bytesRead, NULL);
+	if (!readSuccess || bytesRead != SECTOR_SIZE)
+	{
+		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
+		CloseHandle(driveHandle);		
+		return -1;
+	}
+	
+	
+	if (!std::memcmp(buffer + 0x3, "NTFS    ", 8))
+		std::cout << "This is an NTFS boot sector.\n";
+	else
+	{
+		std::cout << "Not an NTFS file system!\n";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+	uint16_t bps = 0;
+	uint32_t spc = 0;
+	uint64_t MFTcn = 0;
+	uint32_t frsSize = 0;
+	std::memcpy(&bps, buffer + 0x0B, 2);
+	spc = buffer[0x0D] <= 0x80 ? buffer[0x0D] : 1u << (256 - buffer[0x0D]);
+	std::memcpy(&MFTcn, buffer + 0x30, 8);
+	if (buffer[0x40] >= 0x80) // if it can be interpreted as negative then the value is in bytes
+	{
+		frsSize = 1u << (256 - buffer[0x40]);
+	}
+	else // the value is in clusters
+	{
+		frsSize = buffer[0x40] * spc * bps;
+	}
+	
+	if (bps < 512 || spc == 0 || MFTcn == 0 || frsSize % 2 != 0)
+	{
+		std::cout << "BPS, SPC or MFTCn is incorrect.\n";
+		CloseHandle(driveHandle);		
+		return -1;
+	}
+	std::cout << "----------\n" << std::dec
+			  << "BpS (0x0B): " << bps << "\nSpC (0x0D): " 
+		      << spc 		    << "\nMaster File Table Cluster Number (0x30): "
+		      << MFTcn          << "\nBytes Per File Record Segment (0x40): " 
+			  << frsSize        << std::endl;
+	size_t partitionOffset = firstLBAinSectors * SECTOR_SIZE;
+	size_t mftOffset = partitionOffset + MFTcn * bps * spc;
+	if (mftOffset % 512 != 0)
+	{
+		std::cout << "Master File Table address must be a multiple of 512!";
+		CloseHandle(driveHandle);		
+		return -1;
+	}
+
+	largeInt.QuadPart = mftOffset;  // File pointer points to Master File Table
+	if (!SetFilePointerEx(driveHandle, largeInt, NULL, FILE_BEGIN))
+	{
+		std::cout << "SetFilePointerEx failed with error code: " << GetLastError() << std::endl;		
+		CloseHandle(driveHandle);
+		return -1;
+	}
+	std::vector<BYTE> mftrec(frsSize);
+	auto* pmftrec = mftrec.data();
+	readSuccess = ReadFile(driveHandle, pmftrec, frsSize, &bytesRead, NULL);
+	if (!readSuccess || bytesRead != frsSize)
+	{
+		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
+		CloseHandle(driveHandle);	
+		return -1;
+	}
+
+	if (std::memcmp(pmftrec, "FILE", 4))
+	{
+		if (!std::memcmp(pmftrec, "BAAD", 4))
+		{
+			std::cout << "Check disk (chkdsk) ran. Quitting";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+		else
+		{
+			std::cout << "Unknown MFT record signature encounter.";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+	}
+	else
+	{
+		std::cout << "MFT correct signature: \"FILE\" " << std::endl;
+	}
+
+	// Torn-write check and USA fixup (we check the USA for USN and compare two USNs
+	// from sec1 and sec2, if they mismatch the record is corrupted, rip
+
+	// if they match, we then replace the last 2 stamp bytes with 
+	// original bytes from USA[1] and USA[2] accordingly
+	// this procedure is applied every MFT record
+
+	uint16_t USAoffset = 0;
+	uint16_t USAsize = 0;
+	std::memcpy(&USAoffset, pmftrec + 0x04, 2);
+	std::memcpy(&USAsize, pmftrec + 0x06, 2);
+
+	if(!USAoffset)
+	{
+		std::cout << "USA Offset is 0, $MFT.. Quitting"; 
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
+	if (USAsize != (frsSize / SECTOR_SIZE) + 1)
+	{
+		// USA is made up of 1 stamp number and 1 entry from x sectors
+		// so USA size = x + 1
+		// thus we check for how many sectors are in file record segment and add 1 to it
+		std::cout << "USA size mismatch that of FRS size read from NTFS boot sector, record is corrupted";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+	
+	auto* USA = pmftrec + USAoffset;
+	for (int i = SECTOR_SIZE; i <= frsSize; i += SECTOR_SIZE)
+	{
+		// if they dont match at any point, break the loop
+		if (std::memcmp(USA, &pmftrec[i - 2], 2) != std::memcmp(USA, &pmftrec[i- 2], 2))
+		{
+			std::cout << "USN don't match, torn-write detected, quitting..";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+	}
 
 
-	delete[] entries;
-	delete[] buffer;
+	
 	CloseHandle(driveHandle); 
 }
