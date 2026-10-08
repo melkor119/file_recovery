@@ -3,15 +3,50 @@
 #include <initguid.h>
 #include <SetupAPI.h>
 #include <vector>
+#include <memory>	
 
 #pragma comment(lib, "setupapi.lib")
 
-#define SECTOR_SIZE 512
+#define SECTOR_SIZE 512	
 
 static const unsigned char basicDataPartitionGUID[16] = {
 	0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
 	0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
 };
+
+#pragma pack (push, 1)
+struct AttributeHeader {
+	uint32_t    attributeType;          
+	uint32_t    length;             
+	uint8_t     nonResident;           
+	uint8_t     nameLength;
+	uint16_t    nameOffset;
+	uint16_t    flags;
+	uint16_t    attributeID;
+};
+struct NonResidentAttributeHeader : AttributeHeader
+{
+	uint64_t firstCluster;
+	uint64_t lastCluster;
+	uint16_t dataRunsOffset;      
+	uint16_t compressionUnit;
+	uint32_t unused;
+	uint64_t attributeAllocated;
+	uint64_t attributeSize;
+	uint64_t streamDataSize;
+};
+#pragma pack (pop)
+
+static bool has_flag(std::uint32_t value, unsigned int bit)
+{
+	if (bit >= 32) return false;
+	return (value & (std::uint32_t{ 1 } << bit)) != 0;
+}
+
+static bool inBounds(size_t offset, size_t len, size_t boundary)
+{
+	return len <= boundary && offset <= boundary - len;
+}
 
 int main()
 
@@ -210,7 +245,7 @@ int main()
 	uint64_t MFTcn = 0;
 	uint32_t frsSize = 0;
 	std::memcpy(&bps, buffer + 0x0B, 2);
-	spc = buffer[0x0D] <= 0x80 ? buffer[0x0D] : 1u << (256 - buffer[0x0D]);
+	spc = buffer[0x0D] <= 0x80 ? buffer[0x0D] : std::uint32_t{ 1 } << (256 - buffer[0x0D]);
 	std::memcpy(&MFTcn, buffer + 0x30, 8);
 	if (buffer[0x40] >= 0x80) // if it can be interpreted as negative then the value is in bytes
 	{
@@ -221,7 +256,7 @@ int main()
 		frsSize = buffer[0x40] * spc * bps;
 	}
 	
-	if (bps < 512 || spc == 0 || MFTcn == 0 || frsSize % 2 != 0)
+	if (bps < 512 || spc == 0 || MFTcn == 0 || frsSize % SECTOR_SIZE != 0)
 	{
 		std::cout << "BPS, SPC or MFTCn is incorrect.\n";
 		CloseHandle(driveHandle);		
@@ -278,11 +313,11 @@ int main()
 		std::cout << "MFT correct signature: \"FILE\" " << std::endl;
 	}
 
-	// Torn-write check and USA fixup (we check the USA for USN and compare two USNs
-	// from sec1 and sec2, if they mismatch the record is corrupted, rip
+	// Torn-write check and USA fixup (we check the USA for USN and compare x USNs
+	// from sec1 and sec2 ... secX, if they mismatch the record is corrupted, rip
 
 	// if they match, we then replace the last 2 stamp bytes with 
-	// original bytes from USA[1] and USA[2] accordingly
+	// original bytes from USA[1] and USA[2] ... USA[X] accordingly
 	// this procedure is applied every MFT record
 
 	uint16_t USAoffset = 0;
@@ -290,14 +325,16 @@ int main()
 	std::memcpy(&USAoffset, pmftrec + 0x04, 2);
 	std::memcpy(&USAsize, pmftrec + 0x06, 2);
 
-	if(!USAoffset)
+	if(!USAoffset || !USAsize)
 	{
-		std::cout << "USA Offset is 0, $MFT.. Quitting"; 
+		std::cout << "USA Offset or USA Size is 0, $MFT.. Quitting"; 
 		CloseHandle(driveHandle);
 		return -1;
 	}
 
-	if (USAsize != (frsSize / SECTOR_SIZE) + 1)
+	const size_t sectorsInFRS = frsSize / SECTOR_SIZE;
+
+	if (USAsize != sectorsInFRS + 1)
 	{
 		// USA is made up of 1 stamp number and 1 entry from x sectors
 		// so USA size = x + 1
@@ -307,17 +344,114 @@ int main()
 		return -1;
 	}
 	
-	auto* USA = pmftrec + USAoffset;
-	for (int i = SECTOR_SIZE; i <= frsSize; i += SECTOR_SIZE)
+	auto* temp = pmftrec + USAoffset;
+	auto* USA = reinterpret_cast<WORD*>(temp);
+	
+	for (size_t i = SECTOR_SIZE; i <= frsSize; i += SECTOR_SIZE)
 	{
-		// if they dont match at any point, break the loop
-		if (std::memcmp(USA, &pmftrec[i - 2], 2) != std::memcmp(USA, &pmftrec[i- 2], 2))
+		// if they dont match at any point, quit
+		if (std::memcmp(&pmftrec[i - 2], USA, 2))
 		{
 			std::cout << "USN don't match, torn-write detected, quitting..";
 			CloseHandle(driveHandle);
 			return -1;
 		}
 	}
+
+	for (size_t i = SECTOR_SIZE, j = 1; i <= frsSize && j <= sectorsInFRS; i += SECTOR_SIZE, j++)
+	{
+		std::memcpy(&pmftrec[i - 2], &USA[j], 2);
+	}
+	
+	uint16_t firstAttrOff = 0;
+	uint32_t usedSize = 0; // used size of the record
+	std::memcpy(&firstAttrOff, pmftrec + 0x14, 2);
+	std::memcpy(&usedSize, pmftrec + 0x18, 4);
+
+	if (usedSize > frsSize || usedSize < firstAttrOff)
+	{
+		std::cout << "Used size is corrupted. Quitting.\n";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
+	if (firstAttrOff < 0x30 || firstAttrOff % 8 != 0 || !inBounds(firstAttrOff, 16, usedSize))
+	{
+		std::cout << "Offset is either out of bounds, lower than the minimal amount or misaligned. Quitting";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
+	BYTE* attr = pmftrec + firstAttrOff;
+
+	std::uint32_t typeCode = 0;
+	std::uint32_t attrLength = 0;
+	size_t pos = firstAttrOff;
+	NonResidentAttributeHeader dataAttr = {};
+	bool dataFound = false;
+
+	while (true)
+	{
+		if (!inBounds(pos, 4, usedSize)) {
+			std::cout << "Corrupted record..\n";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		std::memcpy(&typeCode, attr, 4);
+
+		if (typeCode == 0xFFFFFFFF)
+		{
+			std::cout << "Attribute list end..\n";
+			break;
+		}
+
+		if(!inBounds(pos, 8, usedSize)) {
+			std::cout << "Corrupted record..\n";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		std::memcpy(&attrLength, attr + 0x04, 4);
+		if (attrLength < 16 || attrLength % 8 != 0 || !inBounds(pos, attrLength, usedSize))
+		{
+			std::cout << "Attribute length is either not 16 bytes(at least), not divisible by 8 or out of bounds! Quitting.";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		std::uint8_t nameLen = 1;
+		std::uint8_t nonresFlag = 0;
+		std::memcpy(&nameLen, attr + 0x09, 1);
+		std::memcpy(&nonresFlag, attr + 0x08, 1);
+		if (typeCode == 0x80 && nameLen == 0 && nonresFlag != 0)
+		{
+			if (attrLength >= sizeof(NonResidentAttributeHeader))
+			{
+				std::memcpy(&dataAttr, attr, sizeof(NonResidentAttributeHeader));
+				dataFound = true;
+			}
+			else
+			{
+				std::cout << "Attribute length mismatch with the documented NonResidentAttributeHeader size.."
+					<< "Quitting.";
+				CloseHandle(driveHandle);
+				return -1;
+			}
+			break;
+		}
+		else
+			attr = attr + attrLength;
+		pos += attrLength;
+	}
+
+	if (!dataFound)
+	{
+		std::cout << "Non-resident $DATA attribute could not be found! Quitting.";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+	
 
 
 	
