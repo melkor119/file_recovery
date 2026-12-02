@@ -4,10 +4,14 @@
 #include <SetupAPI.h>
 #include <vector>
 #include <memory>	
+#include <unordered_map>
 
 #pragma comment(lib, "setupapi.lib")
 
-#define SECTOR_SIZE 512	
+constexpr uint64_t MFT_REF_MASK = 0x0000'FFFF'FFFF'FFFFULL;
+
+
+static uint32_t sectorSize = 512;
 
 static const unsigned char basicDataPartitionGUID[16] = {
 	0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
@@ -15,6 +19,24 @@ static const unsigned char basicDataPartitionGUID[16] = {
 };
 
 #pragma pack (push, 1)
+struct FileRecordHeader {
+	uint32_t    magic;              // "FILE"
+	uint16_t    updateSequenceOffset;
+	uint16_t    updateSequenceSize;
+	uint64_t    logSequence;
+	uint16_t    sequenceNumber;
+	uint16_t    hardLinkCount;
+	uint16_t    firstAttributeOffset;       // Number of bytes between the start of the header and the first attribute header.
+	uint16_t    inUse : 1;          // Whether the record is in use.
+	uint16_t    isDirectory : 1;
+	uint32_t    usedSize;
+	uint32_t    allocatedSize;
+	uint64_t    fileReference;
+	uint16_t    nextAttributeID;
+	uint16_t    unused;
+	uint32_t    recordNumber;           // The record number. We'll need this later.
+};
+
 struct AttributeHeader {
 	uint32_t    attributeType;          
 	uint32_t    length;             
@@ -35,17 +57,138 @@ struct NonResidentAttributeHeader : AttributeHeader
 	uint64_t attributeSize;
 	uint64_t streamDataSize;
 };
+
+struct ResidentAttributeHeader : AttributeHeader {
+	uint32_t    attributeLength;
+	uint16_t    attributeOffset;
+	uint8_t     indexed;
+	uint8_t     unused;
+};
+
+struct FileNameAttributeHeader : ResidentAttributeHeader {
+	uint64_t    parentRecordNumber;
+	uint64_t    creationTime;
+	uint64_t    modificationTime;
+	uint64_t    metadataModificationTime;
+	uint64_t    readTime;
+	uint64_t    allocatedSize;
+	uint64_t    realSize;
+	uint32_t    flags;
+	uint32_t    repase;
+	uint8_t     fileNameLength;         // The length of the filename in wide chars.
+	uint8_t     namespaceType;          // If this = 2 then it's the DOS name of the file. We ignore these.
+	wchar_t     fileName[1];            // The filename in UTF-16.
+};
 #pragma pack (pop)
 
-static bool has_flag(std::uint32_t value, unsigned int bit)
+struct FileNameEntry
+{
+	std::wstring name;
+	uint64_t parentReference;
+};
+
+struct File
+{
+	FILETIME creationTime;
+	FILETIME modificationTime;
+	FILETIME accessTime;
+	uint64_t recordNumber = 0;
+	uint64_t sequenceNumber = 0;
+	bool inUse = false;
+	bool isDirectory = false;
+	std::vector<FileNameEntry> names
+};
+
+static_assert(sizeof(NonResidentAttributeHeader) == 64, "NonResidentAttributeHeader must be 64 bytes..");
+static_assert(offsetof(NonResidentAttributeHeader, dataRunsOffset) == 0x20, "dataRunsOffset must be sitting at 0x20..");
+
+
+static inline bool has_flag(std::uint32_t value, unsigned int bit)
 {
 	if (bit >= 32) return false;
 	return (value & (std::uint32_t{ 1 } << bit)) != 0;
 }
 
-static bool inBounds(size_t offset, size_t len, size_t boundary)
+static inline bool inBounds(size_t offset, size_t len, size_t boundary)
 {
 	return len <= boundary && offset <= boundary - len;
+}
+
+
+static bool USAfixup(BYTE* pRec, uint32_t recordSize)
+{
+	uint32_t usedSize = 0; // used size of the record
+	uint16_t firstAttrOff = 0;
+	std::memcpy(&usedSize, pRec + 0x18, 4);
+	std::memcpy(&firstAttrOff, pRec + 0x14, 2);
+
+	if (firstAttrOff < 0x30 || firstAttrOff % 8 != 0 || !inBounds(firstAttrOff, 16, usedSize))
+	{
+		std::cout << "Offset is either out of bounds, lower than the minimal amount or misaligned. \n";
+		return false;
+	}
+
+	if (usedSize > recordSize || usedSize < firstAttrOff)
+	{
+		std::cout << "Used size is corrupted. Quitting.\n";
+		return false;
+	}
+
+	// Torn-write check and USA fixup (we check the USA for USN and compare x USNs
+	// from sec1 and sec2 ... secX, if they mismatch the record is corrupted, rip
+
+	// if they match, we then replace the last 2 stamp bytes with 
+	// original bytes from USA[1] and USA[2] ... USA[X] accordingly
+	// this procedure is applied every MFT record
+
+
+	uint16_t USAoffset = 0;
+	uint16_t USAsize = 0;
+	std::memcpy(&USAoffset, pRec + 0x04, 2);
+	std::memcpy(&USAsize, pRec + 0x06, 2);
+
+	if (!USAoffset || !USAsize)
+	{
+		std::cout << "USA Offset or USA Size is 0, $MFT.. Quitting";
+		return false;
+	}
+
+	if (!inBounds(USAoffset, USAsize * 2, usedSize))
+	{
+		std::cout << "USA exceeds usedSize, corrupted record, quitting.";
+		return false;
+	}
+
+	const size_t sectorsInFRS = recordSize / sectorSize;
+
+	if (USAsize != sectorsInFRS + 1)
+	{
+		// USA is made up of 1 stamp number and 1 entry from x sectors
+		// so USA size = x + 1
+		// thus we check for how many sectors are in file record segment and add 1 to it
+		std::cout << "USA size mismatch that of FRS size read from NTFS boot sector, record is corrupted";
+		return false;
+	}
+
+	auto* temp = pRec + USAoffset;
+	auto* USA = reinterpret_cast<WORD*>(temp);
+
+	for (size_t i = sectorSize; i <= recordSize; i += sectorSize)
+	{
+		// if they dont match at any point, quit
+		if (std::memcmp(&pRec[i - 2], USA, 2))
+		{
+			std::cout << "USN don't match, torn-write detected, quitting..";
+			return false;
+		}
+	}
+
+	for (size_t i = sectorSize, j = 1; i <= recordSize && j <= sectorsInFRS; i += sectorSize, j++)
+	{
+		std::memcpy(&pRec[i - 2], &USA[j], 2);
+	}
+
+	return true;
 }
 
 int main()
@@ -119,10 +262,10 @@ int main()
 	DWORD bytesRead = 0;
 
 	std::cout << "Drive opened successfully!" << std::endl;
-	std::vector<BYTE> sector(SECTOR_SIZE);
+	std::vector<BYTE> sector(sectorSize);
 	auto* buffer = sector.data();
-	BOOL readSuccess = ReadFile(driveHandle, buffer, SECTOR_SIZE, &bytesRead, NULL);
-	if (!readSuccess || bytesRead != SECTOR_SIZE)
+	BOOL readSuccess = ReadFile(driveHandle, buffer, sectorSize, &bytesRead, NULL);
+	if (!readSuccess || bytesRead != sectorSize)
 	{
 		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
 		CloseHandle(driveHandle);
@@ -153,9 +296,9 @@ int main()
 		std::cout << "Partition type is GPT (GUID Partition Table)" << std::endl;
 	}
 
-	readSuccess = ReadFile(driveHandle, buffer, SECTOR_SIZE, &bytesRead, NULL);
+	readSuccess = ReadFile(driveHandle, buffer, sectorSize, &bytesRead, NULL);
 
-	if (!readSuccess || bytesRead != SECTOR_SIZE)
+	if (!readSuccess || bytesRead != sectorSize)
 	{
 		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
 		CloseHandle(driveHandle);		
@@ -216,15 +359,15 @@ int main()
 	}
 
 	LARGE_INTEGER largeInt;
-	largeInt.QuadPart = firstLBAinSectors * SECTOR_SIZE; // File pointer points to first entry
+	largeInt.QuadPart = firstLBAinSectors * sectorSize; // File pointer points to first entry
 	if (!SetFilePointerEx(driveHandle, largeInt, NULL, FILE_BEGIN))
 	{
 		std::cout << "SetFilePointerEx failed with error code: " << GetLastError() << std::endl;		
 		CloseHandle(driveHandle);
 		return -1;
 	}
-	readSuccess = ReadFile(driveHandle, buffer, SECTOR_SIZE, &bytesRead, NULL);
-	if (!readSuccess || bytesRead != SECTOR_SIZE)
+	readSuccess = ReadFile(driveHandle, buffer, sectorSize, &bytesRead, NULL);
+	if (!readSuccess || bytesRead != sectorSize)
 	{
 		std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
 		CloseHandle(driveHandle);		
@@ -240,10 +383,13 @@ int main()
 		CloseHandle(driveHandle);
 		return -1;
 	}
+
 	uint16_t bps = 0;
 	uint32_t spc = 0;
 	uint64_t MFTcn = 0;
 	uint32_t frsSize = 0;
+	uint64_t totalSectors = 0;
+	std::memcpy(&totalSectors, buffer + 0x28, 8);
 	std::memcpy(&bps, buffer + 0x0B, 2);
 	spc = buffer[0x0D] <= 0x80 ? buffer[0x0D] : std::uint32_t{ 1 } << (256 - buffer[0x0D]);
 	std::memcpy(&MFTcn, buffer + 0x30, 8);
@@ -256,19 +402,25 @@ int main()
 		frsSize = buffer[0x40] * spc * bps;
 	}
 	
-	if (bps < 512 || spc == 0 || MFTcn == 0 || frsSize % SECTOR_SIZE != 0)
+	sectorSize = bps;
+
+	if (bps < 512 || spc == 0 || MFTcn == 0 || frsSize % sectorSize != 0)
 	{
 		std::cout << "BPS, SPC or MFTCn is incorrect.\n";
 		CloseHandle(driveHandle);		
 		return -1;
 	}
-	std::cout << "----------\n" << std::dec
-			  << "BpS (0x0B): " << bps << "\nSpC (0x0D): " 
-		      << spc 		    << "\nMaster File Table Cluster Number (0x30): "
-		      << MFTcn          << "\nBytes Per File Record Segment (0x40): " 
-			  << frsSize        << std::endl;
-	size_t partitionOffset = firstLBAinSectors * SECTOR_SIZE;
-	size_t mftOffset = partitionOffset + MFTcn * bps * spc;
+	uint64_t totalClusters = totalSectors / spc;
+	std::cout << "----------\n"                                << std::dec	
+		      << "BpS (0x0B): "                                << bps
+			  << "\nTotal Clusters in the Volume (0x28): "     << totalClusters
+			  << "\nSpC (0x0D): "                              << spc 		   
+			  << "\nMaster File Table Cluster Number (0x30): " << MFTcn          
+			  << "\nBytes Per File Record Segment (0x40): "    << frsSize        
+			  <<  std::endl;
+
+	uint64_t partitionOffset = firstLBAinSectors * sectorSize;
+	uint64_t mftOffset = partitionOffset + MFTcn * bps * spc;
 	if (mftOffset % 512 != 0)
 	{
 		std::cout << "Master File Table address must be a multiple of 512!";
@@ -313,12 +465,32 @@ int main()
 		std::cout << "MFT correct signature: \"FILE\" " << std::endl;
 	}
 
+	uint32_t usedSize = 0; // used size of the record
+	uint16_t firstAttrOff = 0;
+	std::memcpy(&usedSize, pmftrec + 0x18, 4);
+	std::memcpy(&firstAttrOff, pmftrec + 0x14, 2);
+
+	if (firstAttrOff < 0x30 || firstAttrOff % 8 != 0 || !inBounds(firstAttrOff, 16, usedSize))
+	{
+		std::cout << "Offset is either out of bounds, lower than the minimal amount or misaligned. Quitting";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
+	if (usedSize > frsSize || usedSize < firstAttrOff)
+	{
+		std::cout << "Used size is corrupted. Quitting.\n";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
 	// Torn-write check and USA fixup (we check the USA for USN and compare x USNs
 	// from sec1 and sec2 ... secX, if they mismatch the record is corrupted, rip
 
 	// if they match, we then replace the last 2 stamp bytes with 
 	// original bytes from USA[1] and USA[2] ... USA[X] accordingly
 	// this procedure is applied every MFT record
+
 
 	uint16_t USAoffset = 0;
 	uint16_t USAsize = 0;
@@ -332,7 +504,14 @@ int main()
 		return -1;
 	}
 
-	const size_t sectorsInFRS = frsSize / SECTOR_SIZE;
+	if (!inBounds(USAoffset, USAsize * 2, usedSize))
+	{
+		std::cout << "USA exceeds usedSize, corrupted record, quitting.";
+		CloseHandle(driveHandle);
+		return -1;
+	}
+
+	const size_t sectorsInFRS = frsSize / sectorSize;
 
 	if (USAsize != sectorsInFRS + 1)
 	{
@@ -347,7 +526,7 @@ int main()
 	auto* temp = pmftrec + USAoffset;
 	auto* USA = reinterpret_cast<WORD*>(temp);
 	
-	for (size_t i = SECTOR_SIZE; i <= frsSize; i += SECTOR_SIZE)
+	for (size_t i = sectorSize; i <= frsSize; i += sectorSize)
 	{
 		// if they dont match at any point, quit
 		if (std::memcmp(&pmftrec[i - 2], USA, 2))
@@ -358,35 +537,16 @@ int main()
 		}
 	}
 
-	for (size_t i = SECTOR_SIZE, j = 1; i <= frsSize && j <= sectorsInFRS; i += SECTOR_SIZE, j++)
+	for (size_t i = sectorSize, j = 1; i <= frsSize && j <= sectorsInFRS; i += sectorSize, j++)
 	{
 		std::memcpy(&pmftrec[i - 2], &USA[j], 2);
-	}
-	
-	uint16_t firstAttrOff = 0;
-	uint32_t usedSize = 0; // used size of the record
-	std::memcpy(&firstAttrOff, pmftrec + 0x14, 2);
-	std::memcpy(&usedSize, pmftrec + 0x18, 4);
-
-	if (usedSize > frsSize || usedSize < firstAttrOff)
-	{
-		std::cout << "Used size is corrupted. Quitting.\n";
-		CloseHandle(driveHandle);
-		return -1;
-	}
-
-	if (firstAttrOff < 0x30 || firstAttrOff % 8 != 0 || !inBounds(firstAttrOff, 16, usedSize))
-	{
-		std::cout << "Offset is either out of bounds, lower than the minimal amount or misaligned. Quitting";
-		CloseHandle(driveHandle);
-		return -1;
 	}
 
 	BYTE* attr = pmftrec + firstAttrOff;
 
 	std::uint32_t typeCode = 0;
 	std::uint32_t attrLength = 0;
-	size_t pos = firstAttrOff;
+	uint64_t pos = firstAttrOff;
 	NonResidentAttributeHeader dataAttr = {};
 	bool dataFound = false;
 
@@ -451,6 +611,217 @@ int main()
 		CloseHandle(driveHandle);
 		return -1;
 	}
+	
+	uint8_t dataRunHeader = 0;
+	uint64_t clusterNumber = 0;
+	uint16_t dataRunsOffsetIndex = dataAttr.dataRunsOffset;
+	uint64_t rawPos = 0;
+	uint64_t bpc = bps * spc;
+	uint64_t vcn = dataAttr.firstCluster;
+
+	const size_t MFT_FILES_PER_BUFFER = 16384;
+	std::vector<uint8_t>fileBuffer(frsSize * MFT_FILES_PER_BUFFER);
+	std::vector<File> files;
+
+	while (true)
+	{
+
+		if (dataRunsOffsetIndex >= attrLength)
+		{
+			std::cout << "Corrupt record, attribute length is: " << attrLength << " you can't read beyond" << std::endl;
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		dataRunHeader = attr[dataRunsOffsetIndex]; // read the next data run header
+
+		if (dataRunHeader == 0x00)
+			break;
+
+		if (vcn > dataAttr.lastCluster + 1)
+		{
+			std::cout << "Corrupted record, VCN can't be bigger than stated on the $DATA attr";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		uint8_t offsetFieldBytes = dataRunHeader >> 4; // high nibble for offset bytes
+		uint8_t lengthFieldBytes = dataRunHeader & 0x0F; // low nibble for length bytes
+
+		if (lengthFieldBytes == 0 || lengthFieldBytes > 8 || offsetFieldBytes > 8)
+		{
+			std::cout << "Corrupted record, cluster cap is 8 bytes max.";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		if (offsetFieldBytes + lengthFieldBytes > attrLength - dataRunsOffsetIndex - 1)
+		{
+			std::cout << "Corrupted record, field bytes exceed over attribute boundaries..";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		uint64_t drLengthinClusters = 0;
+		uint64_t drOffset = 0;
+
+		for (size_t i = 0; i < lengthFieldBytes; i++)
+		{
+			drLengthinClusters |= static_cast<uint64_t>(attr[dataRunsOffsetIndex + 1 + i]) << (i * 8);
+		}
+
+		if (drLengthinClusters == 0 || drLengthinClusters > totalClusters)
+		{
+			std::cout << "Invalid data run cluster length..";
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		for (size_t i = 0; i < offsetFieldBytes; i++)
+		{
+			drOffset |= static_cast<uint64_t>(attr[dataRunsOffsetIndex + lengthFieldBytes + 1 + i]) << (i * 8);
+		}
+
+		vcn += drLengthinClusters;
+
+		dataRunsOffsetIndex += 1 + lengthFieldBytes + offsetFieldBytes;
+		// advance in data runs, 1 for the header itself
+
+		if (offsetFieldBytes == 0) // if its a sparse run
+			continue;
+		else
+		{
+			if (drOffset >> 8 * offsetFieldBytes - 1 & std::uint64_t{ 1 }) // sign extend if top bit is 1
+			{
+				for (size_t i = offsetFieldBytes; i < 8; i++)
+					drOffset |= static_cast<uint64_t>(0xFF) << i * 8;
+			}
+			clusterNumber += drOffset;
+
+			if (clusterNumber >= totalClusters)
+			{
+				std::cout << "Underflow occurred, cluster number can't be greater than total clusters..\n";
+				CloseHandle(driveHandle);
+				return -1;
+			}
+
+
+
+			rawPos = partitionOffset + clusterNumber * bpc;
+		}
+
+
+		size_t filesRemaining = (drLengthinClusters * bpc) / frsSize;
+		size_t filesToLoad = MFT_FILES_PER_BUFFER;
+		largeInt.QuadPart = rawPos; // position in the disk where the runlist starts!
+									// relative to last LCN
+
+		if (!SetFilePointerEx(driveHandle, largeInt, NULL, FILE_BEGIN))
+		{
+			std::cout << "SetFilePointerEx failed with error code: " << GetLastError() << std::endl;
+			CloseHandle(driveHandle);
+			return -1;
+		}
+
+		std::unordered_map<uint64_t, File> FileMap;
+
+		while (filesRemaining)
+		{
+			if (filesRemaining < filesToLoad) filesToLoad = filesRemaining;
+			readSuccess = ReadFile(driveHandle, fileBuffer.data(), 
+				filesToLoad * frsSize, &bytesRead, NULL);
+			if (!readSuccess || bytesRead != filesToLoad * frsSize)
+			{
+				std::cout << "ReadFile failed! Error " << GetLastError() << std::endl;
+				CloseHandle(driveHandle);
+				return -1;
+			}
+
+			filesRemaining -= filesToLoad;
+
+			for (size_t i = 0; i < filesToLoad; i++)
+			{
+				auto* pRec = reinterpret_cast<FileRecordHeader*>(fileBuffer.data() + i * frsSize);
+				if (pRec->magic == 0x454C4946) // "FILE"
+				{
+					if (!USAfixup(reinterpret_cast<BYTE*>(pRec), frsSize)) continue;
+					if (!pRec->inUse || pRec->isDirectory)
+					{
+						AttributeHeader* attrheader = reinterpret_cast<AttributeHeader*>(reinterpret_cast<BYTE*>(pRec) + pRec->firstAttributeOffset);
+						pos = pRec->firstAttributeOffset;
+						while (true)
+						{
+							File file{};
+
+							if (attrheader->attributeType == 0xFFFFFFFF)
+							{
+								std::cout << "Attribute list end..\n";
+								break;
+							}
+
+							if (attrheader->length < 16 || attrheader->length % 8 != 0 || !inBounds(pRec->firstAttributeOffset, attrheader->length, pRec->usedSize))
+							{
+								std::cout << "Attribute length is either not 16 bytes(at least), not divisible by 8 or out of bounds! Quitting.";
+								break;
+							}
+
+							if (!inBounds(pos , 8, pRec->usedSize)) {
+								std::cout << "Corrupted record..\n";
+								break;
+							}
+
+							file.recordNumber = static_cast<uint64_t>(pRec->recordNumber);
+							if (pRec->inUse && pRec->isDirectory)
+							{
+								file.inUse = true;
+								file.isDirectory = true;
+							}
+							else if (pRec->isDirectory)
+								file.isDirectory = true;
+
+							file.sequenceNumber = pRec->sequenceNumber;
+
+							if (attrheader->attributeType == 0x30) // FILE_NAME attribute
+							{
+								FileNameAttributeHeader* fileAttr = reinterpret_cast<FileNameAttributeHeader*>(attrheader);
+								if (fileAttr->namespaceType != 2 && !fileAttr->nonResident)
+								{
+									FILETIME cT, mT, aT;
+									std::memcpy(&cT, &fileAttr->creationTime, 8);
+									std::memcpy(&mT, &fileAttr->modificationTime, 8);
+									std::memcpy(&aT, &fileAttr->readTime, 8);
+									file.creationTime = cT;
+									file.modificationTime = mT;
+									file.accessTime = aT;
+							
+
+								}
+							}
+							pos += attrheader->length;
+							attrheader = reinterpret_cast<AttributeHeader*>(reinterpret_cast<BYTE*>(attrheader) + attrheader->length);
+						}
+					}
+					else
+						continue;
+				}
+				else
+					continue;
+
+			}
+		}
+
+
+	}
+
+	if (vcn == dataAttr.lastCluster + 1)
+	{
+		std::cout << "The runlist covers all files..\n";
+	}
+	else if (vcn < dataAttr.lastCluster)
+	{
+		std::cout << "Rest of the runs live in $ATTRIBUTE_LIST\n";
+	}
+
 	
 
 
