@@ -124,7 +124,23 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="disk.cpp" />
+    <ClCompile Include="gpt.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="ntfs.cpp" />
+    <ClCompile Include="paths.cpp" />
+    <ClCompile Include="report.cpp" />
+    <ClCompile Include="util.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="disk.h" />
+    <ClInclude Include="gpt.h" />
+    <ClInclude Include="ntfs.h" />
+    <ClInclude Include="ntfs_structs.h" />
+    <ClInclude Include="paths.h" />
+    <ClInclude Include="report.h" />
+    <ClInclude Include="timer.h" />
+    <ClInclude Include="util.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
